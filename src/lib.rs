@@ -61,6 +61,18 @@ macro_rules! base_path {
     };
 }
 
+fn bind_socket(bind_addr: SocketAddrV4) -> std::io::Result<std::net::UdpSocket> {
+    let socket = match std::net::UdpSocket::bind(bind_addr) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    // Set timeout once per socket
+    match socket.set_read_timeout(Some(std::time::Duration::from_millis(5))) {
+        Ok(_) => Ok(socket),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn start_loopback(bind_addr: SocketAddrV4) -> Result<ProxyHandle, c_int> {
     // Create the handle
     let (tx, rx) = channel();
@@ -109,7 +121,7 @@ pub fn start_loopback(bind_addr: SocketAddrV4) -> Result<ProxyHandle, c_int> {
     );
 
     // Synchronously bind socket before returning to caller
-    let socket = match std::net::UdpSocket::bind(bind_addr) {
+    let socket = match bind_socket(bind_addr) {
         Ok(s) => s,
         Err(e) => {
             log_msg(3, format!("EMP socket bind error: {:?}", e));
@@ -119,15 +131,41 @@ pub fn start_loopback(bind_addr: SocketAddrV4) -> Result<ProxyHandle, c_int> {
 
     let join_handle = std::thread::spawn(move || {
         let mut ready = false;
+        let mut bound = Some(socket);
         loop {
-            // Attempt to read from the UDP socket
-            match socket.set_read_timeout(Some(std::time::Duration::from_millis(5))) {
-                Ok(_) => {}
-                Err(e) => {
-                    log_msg(2, format!("Unable to set UDP timeout: {:?}\nRebinding to socket", e));
-                    continue;
+            // Die if instructed or if the handle was destroyed
+            match rx.try_recv() {
+                Ok(_) => {
+                    log_msg(1, "EMP instructed to die".to_string());
+                    return;
+                }
+                Err(e) => match e {
+                    std::sync::mpsc::TryRecvError::Empty => {}
+                    std::sync::mpsc::TryRecvError::Disconnected => {
+                        log_msg(1, "Handle has been destroyed".to_string());
+                        return;
+                    }
+                },
+            }
+            // iOS could reclaim socket while suspended
+            if bound.is_none() {
+                match bind_socket(bind_addr) {
+                    Ok(s) => {
+                        log_msg(1, "EMP socket rebound".to_string());
+                        bound = Some(s);
+                    }
+                    Err(e) => {
+                        log_msg(3, format!("EMP socket rebind error: {:?}", e));
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
                 }
             }
+            let socket = match &bound {
+                Some(s) => s,
+                None => continue,
+            };
+            // Attempt to read from the UDP socket
             let mut buf = [0_u8; 2048]; // we can use a small buffer because it will tell us if more is needed
             match socket.recv_from(&mut buf) {
                 Ok((size, endpoint)) => {
@@ -192,23 +230,9 @@ pub fn start_loopback(bind_addr: SocketAddrV4) -> Result<ProxyHandle, c_int> {
                     std::io::ErrorKind::WouldBlock => {}
                     std::io::ErrorKind::TimedOut => {}
                     _ => {
-                        log_msg(3, format!("Error receiving: {}", e));
+                        log_msg(3, format!("Error receiving: {}\nRebinding to socket", e));
+                        bound = None;
                         std::thread::sleep(std::time::Duration::from_millis(10));
-                        continue;
-                    }
-                },
-            }
-            // Die if instructed or if the handle was destroyed
-            match rx.try_recv() {
-                Ok(_) => {
-                    log_msg(1, "EMP instructed to die".to_string());
-                    return;
-                }
-                Err(e) => match e {
-                    std::sync::mpsc::TryRecvError::Empty => continue,
-                    std::sync::mpsc::TryRecvError::Disconnected => {
-                        log_msg(1, "Handle has been destroyed".to_string());
-                        return;
                     }
                 },
             }
